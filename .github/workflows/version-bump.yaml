@@ -24,7 +24,17 @@ jobs:
           set -euo pipefail
 
           current=$(grep -oP '(?<=ARG TAILSCALE_VERSION=")[^"]+' tailscale/Dockerfile)
-          latest=$(curl -fsSL https://api.github.com/repos/tailscale/tailscale/releases/latest | jq -r .tag_name)
+          # Follow pkgs.tailscale.com's stable channel, not GitHub releases.
+          # The Dockerfile downloads from pkgs, and Tailscale sometimes tags a
+          # GitHub release that never ships a Linux tarball (v1.106.7 did this),
+          # which left the add-on pinned to a version that could not build.
+          latest_semver=$(curl -fsSL 'https://pkgs.tailscale.com/stable/?mode=json' | jq -r .TarballsVersion)
+          if [ -z "${latest_semver}" ] || [ "${latest_semver}" = "null" ]; then
+            echo "Could not read stable TarballsVersion from pkgs.tailscale.com" >&2
+            exit 1
+          fi
+          curl -fsSI "https://pkgs.tailscale.com/stable/tailscale_${latest_semver}_arm64.tgz" > /dev/null
+          latest="v${latest_semver}"
 
           echo "current=${current}" >> "$GITHUB_OUTPUT"
           echo "latest=${latest}" >> "$GITHUB_OUTPUT"
