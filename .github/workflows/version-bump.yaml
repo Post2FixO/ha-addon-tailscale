@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
+    inputs:
+      test_version:
+        description: "Dry run: build and test this version (e.g. 1.106.6), never commit."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -13,15 +18,28 @@ permissions:
 jobs:
   bump:
     name: Check for a newer Tailscale release
-    runs-on: ubuntu-latest
+    # Native arm64, same architecture as the add-on, so no emulation needed.
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Compare pinned version against latest upstream release
         id: check
+        env:
+          TEST_VERSION: ${{ inputs.test_version }}
         run: |
           set -euo pipefail
+
+          if [ -n "${TEST_VERSION}" ]; then
+            if ! [[ "${TEST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "test_version must look like 1.106.6" >&2
+              exit 1
+            fi
+            echo "latest=v${TEST_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "up-to-date=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           current=$(grep -oP '(?<=ARG TAILSCALE_VERSION=")[^"]+' tailscale/Dockerfile)
           # Follow pkgs.tailscale.com's stable channel, not GitHub releases.
@@ -56,8 +74,36 @@ jobs:
           sed -i "s/ARG TAILSCALE_VERSION=\"[^\"]*\"/ARG TAILSCALE_VERSION=\"${latest}\"/" tailscale/Dockerfile
           sed -i "s/^version: \".*\"/version: \"${latest_semver}-1\"/" tailscale/config.yaml
 
-      - name: Commit and tag
+      # Gate: nothing is committed unless the image builds and runs. This has to
+      # happen here because pushes made with the workflow's own token never
+      # trigger ci.yaml. On failure the published version stays at the last good
+      # one, and the next daily run evaluates whatever is newest by then.
+      - name: Build the image with the new version
         if: steps.check.outputs.up-to-date == 'false'
+        run: |
+          set -euo pipefail
+
+          docker build \
+            --build-arg BUILD_FROM=ghcr.io/hassio-addons/base/aarch64:21.0.2 \
+            --build-arg BUILD_ARCH=aarch64 \
+            --tag addon-tailscale:candidate \
+            tailscale
+
+      - name: Check the binaries run and report the new version
+        if: steps.check.outputs.up-to-date == 'false'
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          set -euo pipefail
+
+          for bin in tailscale tailscaled; do
+            got=$(docker run --rm --entrypoint "/opt/${bin}" addon-tailscale:candidate --version | sed -n 1p)
+            echo "${bin}: ${got}"
+            [ "${got}" = "${LATEST#v}" ]
+          done
+
+      - name: Commit and tag
+        if: steps.check.outputs.up-to-date == 'false' && inputs.test_version == ''
         env:
           LATEST: ${{ steps.check.outputs.latest }}
         run: |
